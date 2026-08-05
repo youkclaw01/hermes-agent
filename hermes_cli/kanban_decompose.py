@@ -466,3 +466,27 @@ def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
             limit=1000,
         )
     return [row.id for row in rows]
+
+
+def list_auto_decompose_ids(*, tenant: Optional[str] = None) -> list[str]:
+    """Return triage ids that are safe for unattended decomposition.
+
+    Fresh ``triage`` cards are rough work requests and may be specified or
+    fanned out automatically. A task routed to ``triage`` by the unblock-loop
+    breaker is different: its typed blocker and recurrence counter are an
+    explicit human-decision boundary. Keep those cards visible to manual
+    ``hermes kanban decompose`` while excluding them from the gateway's
+    automatic path.
+    """
+    with kb.connect_closing() as conn:
+        rows = kb.list_tasks(
+            conn,
+            status="triage",
+            tenant=tenant,
+            limit=1000,
+        )
+    return [
+        row.id
+        for row in rows
+        if row.block_kind is None and row.block_recurrences == 0
+    ]

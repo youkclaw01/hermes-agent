@@ -6148,8 +6148,15 @@ def decompose_triage_task(
     child_ids: list[str] = []
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
-            "FROM tasks WHERE id = ?",
+            """
+            SELECT id, status, priority, tenant, workspace_kind, workspace_path,
+                   project_id, idempotency_key, max_runtime_seconds,
+                   workflow_template_id, current_step_key, skills,
+                   model_override, provider_override, reasoning_effort,
+                   max_retries, goal_mode, goal_max_turns, session_id
+              FROM tasks
+             WHERE id = ?
+            """,
             (task_id,),
         ).fetchone()
         if root_row is None:
@@ -6163,6 +6170,7 @@ def decompose_triage_task(
         # override with its own 'workspace_kind' / 'workspace_path'.
         root_ws_kind = root_row["workspace_kind"] or "scratch"
         root_ws_path = root_row["workspace_path"]
+        root_idempotency = root_row["idempotency_key"]
 
         # Create children. Status is 'todo' regardless of parents — we
         # link them under the root AFTER creation so the dispatcher
@@ -6194,22 +6202,56 @@ def decompose_triage_task(
                 child_ws_path = root_ws_path
             else:
                 child_ws_path = None
+            child_idempotency = (
+                f"{root_idempotency}:decompose:{idx}"
+                if root_idempotency
+                else f"decompose:{task_id}:{idx}"
+            )
             conn.execute(
-                "INSERT INTO tasks "
-                "(id, title, body, assignee, status, workspace_kind, "
-                " workspace_path, tenant, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
-                (
-                    new_id,
-                    title,
-                    body if isinstance(body, str) else None,
-                    assignee,
-                    child_ws_kind,
-                    child_ws_path,
-                    tenant,
-                    now,
-                    (author or "decomposer"),
-                ),
+                """
+                INSERT INTO tasks (
+                    id, title, body, assignee, status, priority,
+                    workspace_kind, workspace_path, project_id, tenant,
+                    idempotency_key, max_runtime_seconds,
+                    workflow_template_id, current_step_key, skills,
+                    model_override, provider_override, reasoning_effort,
+                    max_retries, goal_mode, goal_max_turns, session_id,
+                    created_at, created_by
+                ) VALUES (
+                    :id, :title, :body, :assignee, 'todo', :priority,
+                    :workspace_kind, :workspace_path, :project_id, :tenant,
+                    :idempotency_key, :max_runtime_seconds,
+                    :workflow_template_id, :current_step_key, :skills,
+                    :model_override, :provider_override, :reasoning_effort,
+                    :max_retries, :goal_mode, :goal_max_turns, :session_id,
+                    :created_at, :created_by
+                )
+                """,
+                {
+                    "id": new_id,
+                    "title": title,
+                    "body": body if isinstance(body, str) else None,
+                    "assignee": assignee,
+                    "priority": int(root_row["priority"] or 0),
+                    "workspace_kind": child_ws_kind,
+                    "workspace_path": child_ws_path,
+                    "project_id": root_row["project_id"],
+                    "tenant": tenant,
+                    "idempotency_key": child_idempotency,
+                    "max_runtime_seconds": root_row["max_runtime_seconds"],
+                    "workflow_template_id": root_row["workflow_template_id"],
+                    "current_step_key": root_row["current_step_key"],
+                    "skills": root_row["skills"],
+                    "model_override": root_row["model_override"],
+                    "provider_override": root_row["provider_override"],
+                    "reasoning_effort": root_row["reasoning_effort"],
+                    "max_retries": root_row["max_retries"],
+                    "goal_mode": int(root_row["goal_mode"] or 0),
+                    "goal_max_turns": root_row["goal_max_turns"],
+                    "session_id": root_row["session_id"],
+                    "created_at": now,
+                    "created_by": author or "decomposer",
+                },
             )
             _append_event(
                 conn, new_id, "created",

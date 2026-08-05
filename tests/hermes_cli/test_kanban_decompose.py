@@ -161,3 +161,29 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert "not in triage" in outcome.reason
 
 
+def test_auto_decompose_excludes_block_loop_human_triage(kanban_home):
+    """A block-loop escalation is a human boundary, not rough auto-fanout input."""
+    with kb.connect() as conn:
+        fresh = kb.create_task(conn, title="rough feature idea", triage=True)
+        human = kb.create_task(conn, title="needs an owner decision", triage=True)
+        conn.execute(
+            "UPDATE tasks SET block_kind = ?, block_recurrences = ? WHERE id = ?",
+            ("needs_input", kb.BLOCK_RECURRENCE_LIMIT, human),
+        )
+        kb._append_event(
+            conn,
+            human,
+            "block_loop_detected",
+            {
+                "kind": "needs_input",
+                "recurrences": kb.BLOCK_RECURRENCE_LIMIT,
+                "limit": kb.BLOCK_RECURRENCE_LIMIT,
+            },
+        )
+
+    # Manual operators can still see and explicitly decompose either card.
+    assert set(decomp.list_triage_ids()) == {fresh, human}
+    # The gateway's automatic path must leave the human escalation alone.
+    assert decomp.list_auto_decompose_ids() == [fresh]
+
+
