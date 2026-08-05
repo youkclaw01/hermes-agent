@@ -106,11 +106,16 @@ def test_decompose_with_fanout_creates_children(kanban_home):
         root = kb.get_task(conn, tid)
         c0 = kb.get_task(conn, outcome.child_ids[0])
         c1 = kb.get_task(conn, outcome.child_ids[1])
+    assert root is not None
+    assert c0 is not None
+    assert c1 is not None
     assert root.status == "todo"
     assert c0.status == "ready"
     assert c1.status == "todo"
     assert c0.assignee == "researcher"
     assert c1.assignee == "engineer"
+    assert c0.idempotency_key == f"decompose:{tid}:0"
+    assert c1.idempotency_key == f"decompose:{tid}:1"
 
 
 def test_decompose_fanout_false_invalid_llm_assignee_uses_default(kanban_home):
