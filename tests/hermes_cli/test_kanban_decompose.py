@@ -165,20 +165,27 @@ def test_auto_decompose_excludes_block_loop_human_triage(kanban_home):
     """A block-loop escalation is a human boundary, not rough auto-fanout input."""
     with kb.connect() as conn:
         fresh = kb.create_task(conn, title="rough feature idea", triage=True)
-        human = kb.create_task(conn, title="needs an owner decision", triage=True)
-        conn.execute(
-            "UPDATE tasks SET block_kind = ?, block_recurrences = ? WHERE id = ?",
-            ("needs_input", kb.BLOCK_RECURRENCE_LIMIT, human),
-        )
-        kb._append_event(
+        human = kb.create_task(
             conn,
-            human,
-            "block_loop_detected",
-            {
-                "kind": "needs_input",
-                "recurrences": kb.BLOCK_RECURRENCE_LIMIT,
-                "limit": kb.BLOCK_RECURRENCE_LIMIT,
-            },
+            title="needs an owner decision",
+            assignee="worker",
+        )
+        assert kb.claim_task(conn, human, claimer="worker") is not None
+        assert kb.block_task(
+            conn, human, reason="owner decision", kind="needs_input"
+        )
+        assert kb.unblock_task(conn, human)
+        assert kb.claim_task(conn, human, claimer="worker") is not None
+        assert kb.block_task(
+            conn, human, reason="owner decision", kind="needs_input"
+        )
+        escalated = kb.get_task(conn, human)
+        assert escalated is not None
+        assert escalated.status == "triage"
+        assert escalated.block_recurrences == kb.BLOCK_RECURRENCE_LIMIT
+        assert any(
+            event.kind == "block_loop_detected"
+            for event in kb.list_events(conn, human)
         )
 
     # Manual operators can still see and explicitly decompose either card.
