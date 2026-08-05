@@ -273,6 +273,7 @@ def decompose_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    require_auto_safe: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks.
 
@@ -369,6 +370,7 @@ def decompose_task(
                 body=body_val,
                 assignee=assignee_val,
                 author=audit_author,
+                require_auto_safe=require_auto_safe,
             )
         if not ok:
             return DecomposeOutcome(
@@ -438,6 +440,7 @@ def decompose_task(
                 children=children,
                 author=audit_author,
                 auto_promote=auto_promote,
+                require_auto_safe=require_auto_safe,
             )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
@@ -479,14 +482,16 @@ def list_auto_decompose_ids(*, tenant: Optional[str] = None) -> list[str]:
     automatic path.
     """
     with kb.connect_closing() as conn:
-        rows = kb.list_tasks(
-            conn,
-            status="triage",
-            tenant=tenant,
-            limit=1000,
+        query = (
+            "SELECT id FROM tasks "
+            "WHERE status = 'triage' "
+            "AND block_kind IS NULL "
+            "AND COALESCE(block_recurrences, 0) = 0"
         )
-    return [
-        row.id
-        for row in rows
-        if row.block_kind is None and row.block_recurrences == 0
-    ]
+        params: list[object] = []
+        if tenant is not None:
+            query += " AND tenant = ?"
+            params.append(tenant)
+        query += " ORDER BY priority DESC, created_at ASC LIMIT 1000"
+        rows = conn.execute(query, params).fetchall()
+    return [row["id"] for row in rows]

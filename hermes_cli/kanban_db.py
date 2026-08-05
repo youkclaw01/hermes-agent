@@ -5972,6 +5972,7 @@ def specify_triage_task(
     body: Optional[str] = None,
     assignee: Optional[str] = None,
     author: Optional[str] = None,
+    require_auto_safe: bool = False,
 ) -> bool:
     """Flesh out a triage task and promote it to ``todo``.
 
@@ -5992,9 +5993,16 @@ def specify_triage_task(
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
     assignee = _canonical_assignee(assignee)
+    auto_safe_clause = ""
+    if require_auto_safe:
+        auto_safe_clause = (
+            " AND block_kind IS NULL "
+            "AND COALESCE(block_recurrences, 0) = 0"
+        )
     with write_txn(conn):
         existing = conn.execute(
-            "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
+            "SELECT title, body, assignee FROM tasks "
+            "WHERE id = ? AND status = 'triage'" + auto_safe_clause,
             (task_id,),
         ).fetchone()
         if existing is None:
@@ -6017,7 +6025,7 @@ def specify_triage_task(
         params.append(task_id)
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'",
+            f"WHERE id = ? AND status = 'triage'{auto_safe_clause}",
             tuple(params),
         )
         if cur.rowcount != 1:
@@ -6055,6 +6063,60 @@ def specify_triage_task(
     return True
 
 
+def _decomposed_project_child_worktree_fields(
+    root_row: sqlite3.Row,
+    child_id: str,
+    title: str,
+) -> tuple[str, str]:
+    """Derive an isolated path and deterministic branch for a project child."""
+    from hermes_cli import projects_db as _pdb
+
+    root_path_raw = root_row["workspace_path"]
+    root_path = Path(root_path_raw).expanduser() if root_path_raw else None
+    if (
+        root_path is None
+        or not root_path.is_absolute()
+        or root_path.name != root_row["id"]
+        or root_path.parent.name != ".worktrees"
+    ):
+        raise ValueError(
+            f"project-linked root {root_row['id']} has no canonical worktree path"
+        )
+
+    project_slug = None
+    root_branch = (root_row["branch_name"] or "").strip()
+    if root_branch:
+        prefix, separator, leaf = root_branch.partition("/")
+        if separator and (
+            leaf == root_row["id"] or leaf.startswith(f"{root_row['id']}-")
+        ):
+            try:
+                project_slug = _pdb.normalize_slug(prefix)
+            except ValueError:
+                project_slug = None
+    if project_slug is None:
+        try:
+            project_slug = _pdb.normalize_slug(root_row["project_id"])
+        except ValueError:
+            project_slug = None
+    if not project_slug:
+        raise ValueError(
+            f"project-linked root {root_row['id']} has no valid project branch slug"
+        )
+
+    repo_root = root_path.parent.parent
+    project = _pdb.Project(
+        id=root_row["project_id"],
+        slug=project_slug,
+        name=project_slug,
+        created_at=0,
+        primary_path=str(repo_root),
+    )
+    child_path = repo_root / ".worktrees" / child_id
+    child_branch = _pdb.branch_name_for(project, child_id, title=title)
+    return str(child_path), child_branch
+
+
 def decompose_triage_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -6063,6 +6125,7 @@ def decompose_triage_task(
     children: list[dict],
     author: Optional[str] = None,
     auto_promote: bool = True,
+    require_auto_safe: bool = False,
 ) -> Optional[list[str]]:
     """Fan a triage task out into child tasks and promote the root to ``todo``.
 
@@ -6147,18 +6210,22 @@ def decompose_triage_task(
     now = int(time.time())
     child_ids: list[str] = []
     with write_txn(conn):
-        root_row = conn.execute(
-            """
+        root_query = """
             SELECT id, status, priority, tenant, workspace_kind, workspace_path,
-                   project_id, idempotency_key, max_runtime_seconds,
+                   branch_name,
+                   project_id, max_runtime_seconds,
                    workflow_template_id, current_step_key, skills,
                    model_override, provider_override, reasoning_effort,
                    max_retries, goal_mode, goal_max_turns, session_id
               FROM tasks
              WHERE id = ?
-            """,
-            (task_id,),
-        ).fetchone()
+        """
+        if require_auto_safe:
+            root_query += (
+                " AND block_kind IS NULL "
+                "AND COALESCE(block_recurrences, 0) = 0"
+            )
+        root_row = conn.execute(root_query, (task_id,)).fetchone()
         if root_row is None:
             return None
         if root_row["status"] != "triage":
@@ -6170,7 +6237,6 @@ def decompose_triage_task(
         # override with its own 'workspace_kind' / 'workspace_path'.
         root_ws_kind = root_row["workspace_kind"] or "scratch"
         root_ws_path = root_row["workspace_path"]
-        root_idempotency = root_row["idempotency_key"]
 
         # Create children. Status is 'todo' regardless of parents — we
         # link them under the root AFTER creation so the dispatcher
@@ -6187,31 +6253,42 @@ def decompose_triage_task(
             # child can't accidentally point a 'dir' at the root's
             # worktree path or vice versa).
             child_ws_kind = child.get("workspace_kind") or root_ws_kind
+            child_branch_name = child.get("branch_name")
             if child.get("workspace_path"):
                 child_ws_path = child.get("workspace_path")
             elif child_ws_kind == "worktree":
-                # Never share one worktree checkout between siblings: the
-                # root's literal path would put every child in the same
-                # directory on the first-dispatched sibling's branch, with
-                # no lock — siblings can be promoted and dispatched
-                # concurrently. Leave the path unset so dispatch
-                # materializes a fresh <repo>/.worktrees/<child-id> per
-                # child from the board anchor.
-                child_ws_path = None
+                if root_row["project_id"]:
+                    child_ws_path, derived_branch = (
+                        _decomposed_project_child_worktree_fields(
+                            root_row, new_id, title
+                        )
+                    )
+                    if not child_branch_name:
+                        child_branch_name = derived_branch
+                else:
+                    # Never share one worktree checkout between siblings. An
+                    # unlinked task falls back to the board's repo anchor.
+                    child_ws_path = None
             elif child_ws_kind == root_ws_kind:
                 child_ws_path = root_ws_path
             else:
                 child_ws_path = None
-            child_idempotency = (
-                f"{root_idempotency}:decompose:{idx}"
-                if root_idempotency
-                else f"decompose:{task_id}:{idx}"
-            )
+            child_idempotency = f"decompose:{task_id}:{idx}"
+            collision = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? "
+                "AND status != 'archived' LIMIT 1",
+                (child_idempotency,),
+            ).fetchone()
+            if collision is not None:
+                raise ValueError(
+                    "decomposed child idempotency key collision: "
+                    f"{child_idempotency!r} is already used by {collision['id']}"
+                )
             conn.execute(
                 """
                 INSERT INTO tasks (
                     id, title, body, assignee, status, priority,
-                    workspace_kind, workspace_path, project_id, tenant,
+                    workspace_kind, workspace_path, branch_name, project_id, tenant,
                     idempotency_key, max_runtime_seconds,
                     workflow_template_id, current_step_key, skills,
                     model_override, provider_override, reasoning_effort,
@@ -6219,7 +6296,7 @@ def decompose_triage_task(
                     created_at, created_by
                 ) VALUES (
                     :id, :title, :body, :assignee, 'todo', :priority,
-                    :workspace_kind, :workspace_path, :project_id, :tenant,
+                    :workspace_kind, :workspace_path, :branch_name, :project_id, :tenant,
                     :idempotency_key, :max_runtime_seconds,
                     :workflow_template_id, :current_step_key, :skills,
                     :model_override, :provider_override, :reasoning_effort,
@@ -6235,6 +6312,7 @@ def decompose_triage_task(
                     "priority": int(root_row["priority"] or 0),
                     "workspace_kind": child_ws_kind,
                     "workspace_path": child_ws_path,
+                    "branch_name": child_branch_name,
                     "project_id": root_row["project_id"],
                     "tenant": tenant,
                     "idempotency_key": child_idempotency,

@@ -31,6 +31,16 @@ def _create_triage(conn, title="rough idea", body=None, assignee=None):
     )
 
 
+def _create_human_triage(conn):
+    tid = kb.create_task(conn, title="needs owner input", assignee="worker")
+    assert kb.claim_task(conn, tid, claimer="worker") is not None
+    assert kb.block_task(conn, tid, reason="owner decision", kind="needs_input")
+    assert kb.unblock_task(conn, tid)
+    assert kb.claim_task(conn, tid, claimer="worker") is not None
+    assert kb.block_task(conn, tid, reason="owner decision", kind="needs_input")
+    return tid
+
+
 def test_specify_promotes_triage_to_todo(kanban_home):
     with kb.connect() as conn:
         tid = _create_triage(conn, title="rough idea")
@@ -57,6 +67,25 @@ def test_specify_rejects_blank_title(kanban_home):
         tid = _create_triage(conn, title="rough")
     with kb.connect() as conn, pytest.raises(ValueError):
         kb.specify_triage_task(conn, tid, title="   ", body="ok")
+
+
+def test_auto_specify_revalidates_human_triage_inside_write_txn(kanban_home):
+    with kb.connect() as conn:
+        tid = _create_human_triage(conn)
+        ok = kb.specify_triage_task(
+            conn,
+            tid,
+            title="must not auto-promote",
+            body="requires a human",
+            author="auto-decomposer",
+            require_auto_safe=True,
+        )
+        task = kb.get_task(conn, tid)
+
+    assert ok is False
+    assert task is not None
+    assert task.status == "triage"
+    assert task.title == "needs owner input"
 
 
 def test_specify_records_audit_comment_only_when_author_given(kanban_home):

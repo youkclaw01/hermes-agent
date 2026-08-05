@@ -1383,7 +1383,9 @@ class GatewayKanbanWatchersMixin:
                         attempted += 1
                         try:
                             outcome = _decomp.decompose_task(
-                                tid, author="auto-decomposer",
+                                tid,
+                                author="auto-decomposer",
+                                require_auto_safe=True,
                             )
                         except Exception:
                             logger.exception(

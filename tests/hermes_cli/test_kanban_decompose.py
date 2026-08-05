@@ -166,6 +166,57 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert "not in triage" in outcome.reason
 
 
+def test_auto_decompose_rejects_human_triage_at_final_boundary(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="needs owner input",
+            assignee="worker",
+            triage=True,
+        )
+    assert decomp.list_auto_decompose_ids() == [tid]
+
+    # Simulate the race after enumeration: the once-eligible card is promoted,
+    # then reaches the block-loop human boundary before the LLM result commits.
+    with kb.connect() as conn:
+        assert kb.specify_triage_task(conn, tid)
+        assert kb.claim_task(conn, tid, claimer="worker") is not None
+        assert kb.block_task(conn, tid, reason="owner decision", kind="needs_input")
+        assert kb.unblock_task(conn, tid)
+        assert kb.claim_task(conn, tid, claimer="worker") is not None
+        assert kb.block_task(conn, tid, reason="owner decision", kind="needs_input")
+
+    llm_payload = jsonlib.dumps({
+        "fanout": True,
+        "rationale": "must not run unattended",
+        "tasks": [
+            {"title": "unsafe child", "assignee": "worker", "parents": []}
+        ],
+    })
+    patches = _patch_list_profiles(["orchestrator", "worker"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(llm_payload), _patch_extra_body():
+            outcome = decomp.decompose_task(
+                tid,
+                author="auto-decomposer",
+                require_auto_safe=True,
+            )
+    finally:
+        for p in patches:
+            p.stop()
+
+    assert not outcome.ok
+    with kb.connect() as conn:
+        root = kb.get_task(conn, tid)
+        task_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    assert root is not None
+    assert root.status == "triage"
+    assert root.block_kind == "needs_input"
+    assert task_count == 1
+
+
 def test_auto_decompose_excludes_block_loop_human_triage(kanban_home):
     """A block-loop escalation is a human boundary, not rough auto-fanout input."""
     with kb.connect() as conn:
@@ -196,6 +247,36 @@ def test_auto_decompose_excludes_block_loop_human_triage(kanban_home):
     # Manual operators can still see and explicitly decompose either card.
     assert set(decomp.list_triage_ids()) == {fresh, human}
     # The gateway's automatic path must leave the human escalation alone.
+    assert decomp.list_auto_decompose_ids() == [fresh]
+
+
+def test_auto_decompose_filters_human_triage_before_limit(kanban_home):
+    with kb.connect() as conn:
+        with kb.write_txn(conn):
+            conn.executemany(
+                """
+                INSERT INTO tasks (
+                    id, title, status, priority, created_at, created_by,
+                    block_kind, block_recurrences
+                ) VALUES (?, ?, 'triage', 100, ?, 'test', 'needs_input', ?)
+                """,
+                [
+                    (
+                        f"t_{index:08x}",
+                        f"human escalation {index}",
+                        index,
+                        kb.BLOCK_RECURRENCE_LIMIT,
+                    )
+                    for index in range(1000)
+                ],
+            )
+        fresh = kb.create_task(
+            conn,
+            title="eligible after excluded prefix",
+            triage=True,
+            priority=-1,
+        )
+
     assert decomp.list_auto_decompose_ids() == [fresh]
 
 
