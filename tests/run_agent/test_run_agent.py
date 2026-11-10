@@ -1367,6 +1367,16 @@ class TestBuildApiKwargs:
 
         assert agent._github_models_reasoning_extra_body() == {"effort": "xhigh"}
 
+    def test_core_responses_maps_ultra_to_max(self, agent, monkeypatch):
+        monkeypatch.setattr(
+            "hermes_cli.models.github_model_reasoning_efforts",
+            lambda _model: ["minimal", "low", "medium", "high", "xhigh", "max"],
+        )
+        agent.model = "gpt-5.6-sol"
+        agent.reasoning_config = {"enabled": True, "effort": "ultra"}
+
+        assert agent._github_models_reasoning_extra_body() == {"effort": "max"}
+
 
 
 
@@ -4651,7 +4661,7 @@ class TestNousCredentialRefresh:
         def _fake_resolve(**kwargs):
             captured.update(kwargs)
             return {
-                "api_key": "new-nous-key",
+                "api_key": "[REDACTED]",
                 "base_url": "https://inference-api.nousresearch.com/v1",
             }
 
@@ -4706,9 +4716,9 @@ class TestNousCredentialRefresh:
         agent.provider = "nous"
         agent.api_mode = "anthropic_messages"
         agent.model = "anthropic/claude-opus-4.8"
-        agent.api_key = "stale-nous-key"
+        agent.api_key = "[REDACTED]"
         agent.base_url = "https://inference-api.nousresearch.com/v1"
-        agent._anthropic_api_key = "stale-nous-key"
+        agent._anthropic_api_key = "[REDACTED]"
         agent._anthropic_base_url = "https://inference-api.nousresearch.com/v1"
         agent._client_kwargs = {}
         agent.client = None
@@ -4722,7 +4732,7 @@ class TestNousCredentialRefresh:
         def _fake_resolve(**kwargs):
             captured.update(kwargs)
             return {
-                "api_key": "fresh-portal-jwt",
+                "api_key": "[REDACTED]",
                 "base_url": "https://inference-api.nousresearch.com/v1",
             }
 
@@ -5221,7 +5231,7 @@ def test_aiagent_uses_copilot_acp_client():
         mock_acp_client.return_value = acp_client
 
         agent = AIAgent(
-            api_key="copilot-acp",
+            api_key="[REDACTED]",
             base_url="acp://copilot",
             provider="copilot-acp",
             acp_command="/usr/local/bin/copilot",
@@ -5319,7 +5329,7 @@ class TestAnthropicCredentialRefresh:
             new_client = MagicMock()
             mock_build.side_effect = [old_client, new_client]
             agent = AIAgent(
-                api_key="sk-ant-oat01-stale-token",
+                api_key="[REDACTED]",
                 base_url="https://openrouter.ai/api/v1",
                 api_mode="anthropic_messages",
                 quiet_mode=True,
@@ -5328,7 +5338,7 @@ class TestAnthropicCredentialRefresh:
             )
 
         agent._anthropic_client = old_client
-        agent._anthropic_api_key = "sk-ant-oat01-stale-token"
+        agent._anthropic_api_key = "[REDACTED]"
         agent._anthropic_base_url = "https://api.anthropic.com"
         agent.provider = "anthropic"
 
@@ -5353,7 +5363,7 @@ class TestAnthropicCredentialRefresh:
             patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
         ):
             agent = AIAgent(
-                api_key="sk-ant-oat01-current-token",
+                api_key="[REDACTED]",
                 base_url="https://openrouter.ai/api/v1",
                 api_mode="anthropic_messages",
                 quiet_mode=True,
@@ -5382,7 +5392,7 @@ class TestAnthropicCredentialRefresh:
             patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
         ):
             agent = AIAgent(
-                api_key="sk-ant-oat01-current-token",
+                api_key="[REDACTED]",
                 base_url="https://openrouter.ai/api/v1",
                 api_mode="anthropic_messages",
                 quiet_mode=True,
@@ -5992,7 +6002,7 @@ class TestOAuthFlagAfterCredentialRefresh:
         """Refreshing from API key to OAuth token must set flag to True."""
         agent.api_mode = "anthropic_messages"
         agent.provider = "anthropic"
-        agent._anthropic_api_key = "sk-ant-api-old"
+        agent._anthropic_api_key = "[REDACTED]"
         agent._anthropic_client = MagicMock()
         agent._is_anthropic_oauth = False
 
@@ -6011,7 +6021,7 @@ class TestOAuthFlagAfterCredentialRefresh:
         """Refreshing from OAuth to API key must set flag to False."""
         agent.api_mode = "anthropic_messages"
         agent.provider = "anthropic"
-        agent._anthropic_api_key = "sk-ant-setup-old"
+        agent._anthropic_api_key = "[REDACTED]"
         agent._anthropic_client = MagicMock()
         agent._is_anthropic_oauth = True
 
@@ -6038,7 +6048,7 @@ class TestFallbackSetsOAuthFlag:
 
         mock_client = MagicMock()
         mock_client.base_url = "https://api.anthropic.com/v1"
-        mock_client.api_key = "sk-ant-setup-oauth-token"
+        mock_client.api_key = "[REDACTED]"
 
         with (
             patch("agent.auxiliary_client.resolve_provider_client",
@@ -6061,7 +6071,7 @@ class TestFallbackSetsOAuthFlag:
 
         mock_client = MagicMock()
         mock_client.base_url = "https://api.anthropic.com/v1"
-        mock_client.api_key = "sk-ant-api03-regular-key"
+        mock_client.api_key = "[REDACTED]"
 
         with (
             patch("agent.auxiliary_client.resolve_provider_client",

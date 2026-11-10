@@ -30,34 +30,24 @@ class CopilotProfile(ProviderProfile):
         extra_body: dict[str, Any] = {}
         if supports_reasoning and model:
             try:
-                from hermes_cli.models import github_model_reasoning_efforts
+                from hermes_cli.models import (
+                    clamp_github_reasoning_effort,
+                    github_model_reasoning_efforts,
+                )
 
                 supported_efforts = github_model_reasoning_efforts(model)
-                if supported_efforts and reasoning_config:
-                    effort = reasoning_config.get("effort", "medium")
-                    # Honor the requested level when the live Copilot catalog
-                    # lists it as supported: gpt-5.5/gpt-5.4 DO support
-                    # ``xhigh``. Only downgrade levels the catalog does NOT
-                    # list (e.g. ``xhigh``/``max`` on models capped lower, or
-                    # ``minimal`` where unsupported), choosing the nearest
-                    # weaker supported level rather than forwarding verbatim.
-                    #
-                    # (Previously this unconditionally mapped xhigh->high, a
-                    #  stale guard that silently capped models which do support
-                    #  the higher level.)
-                    if effort not in supported_efforts:
-                        if effort == "xhigh" and "high" in supported_efforts:
-                            effort = "high"
-                        elif effort == "minimal" and "low" in supported_efforts:
-                            effort = "low"
-                        elif "medium" in supported_efforts:
-                            effort = "medium"
-                        else:
-                            effort = supported_efforts[0]
-                    if effort in supported_efforts:
+                if supported_efforts:
+                    requested_effort = (
+                        reasoning_config.get("effort", "medium")
+                        if reasoning_config
+                        else "medium"
+                    )
+                    effort = clamp_github_reasoning_effort(
+                        requested_effort,
+                        supported_efforts,
+                    )
+                    if effort:
                         extra_body["reasoning"] = {"effort": effort}
-                elif supported_efforts:
-                    extra_body["reasoning"] = {"effort": "medium"}
             except Exception:
                 pass
         return extra_body, {}

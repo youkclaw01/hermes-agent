@@ -871,14 +871,61 @@ def session_search(
     ``@session:<profile>/<id>`` link). Scroll wins over read/discovery when an
     anchor is set — the agent has asked for a specific slice.
     """
+    # Connections opened *here* must be closed here. A caller-supplied ``db``
+    # is owned by the caller and must survive this call. Without this the
+    # long-lived gateway leaks one connection (state.db + -wal + -shm fds) per
+    # invocation until it hits RLIMIT_NOFILE, at which point even the
+    # credential file can no longer be opened and the bot reports
+    # "Provider authentication failed" — the same bug class as #69678/#69567
+    # that gateway/readiness.py already fixed with closing().
+    _owned: list = []
     if db is None:
         try:
             from hermes_state import SessionDB
             db = SessionDB()
+            _owned.append(db)
         except Exception:
             logging.debug("SessionDB unavailable for session_search", exc_info=True)
             from hermes_state import format_session_db_unavailable
             return tool_error(format_session_db_unavailable(), success=False)
+
+    try:
+        return _session_search_inner(
+            query=query,
+            role_filter=role_filter,
+            limit=limit,
+            db=db,
+            current_session_id=current_session_id,
+            session_id=session_id,
+            around_message_id=around_message_id,
+            window=window,
+            sort=sort,
+            profile=profile,
+            _owned=_owned,
+        )
+    finally:
+        for _c in _owned:
+            try:
+                _c.close()
+            except Exception:
+                logging.debug("session_search: close failed", exc_info=True)
+
+
+def _session_search_inner(
+    *,
+    query: str,
+    role_filter,
+    limit: int,
+    db,
+    current_session_id,
+    session_id,
+    around_message_id,
+    window: int,
+    sort,
+    profile,
+    _owned: list,
+) -> str:
+    """Body of :func:`session_search`; the wrapper owns connection lifetime."""
 
     # Normalise a raw `@session:<profile>/<id>` link value passed as session_id.
     # Session ids never contain "/", so a slash unambiguously means profile/id —
@@ -901,6 +948,8 @@ def session_search(
         except Exception as e:
             return tool_error(f"profile '{profile}': {e}", success=False)
         if profile_db is not None:
+            # Opened here → this call owns it; the wrapper's finally closes it.
+            _owned.append(profile_db)
             db = profile_db
             current_session_id = None
 

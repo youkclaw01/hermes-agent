@@ -180,6 +180,46 @@ def _make_photo(file_obj=None):
     return photo
 
 
+class TimedOut(Exception):
+    """Stand-in matching python-telegram-bot's transient timeout class name."""
+
+
+class TestMediaDownloadRetry:
+    @pytest.mark.asyncio
+    async def test_transient_timeout_retries_with_media_specific_timeouts(self, adapter):
+        file_obj = _make_file_obj(b"photo-bytes")
+        photo = _make_photo(file_obj)
+        photo.get_file = AsyncMock(side_effect=[TimedOut("Timed out"), file_obj])
+        adapter.config.extra.update(
+            {
+                "media_download_read_timeout": 75,
+                "media_download_connect_timeout": 15,
+                "media_download_pool_timeout": 20,
+                "media_download_retries": 3,
+                "media_download_retry_base_delay": 0.01,
+            }
+        )
+
+        with patch(
+            "plugins.platforms.telegram.adapter.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep_mock:
+            downloaded_file, payload = await adapter._download_media_bytes(photo)
+
+        assert downloaded_file is file_obj
+        assert payload == bytearray(b"photo-bytes")
+        assert photo.get_file.await_count == 2
+        expected_timeouts = {
+            "read_timeout": 75.0,
+            "write_timeout": 20.0,
+            "connect_timeout": 15.0,
+            "pool_timeout": 20.0,
+        }
+        assert photo.get_file.await_args.kwargs == expected_timeouts
+        assert file_obj.download_as_bytearray.await_args.kwargs == expected_timeouts
+        sleep_mock.assert_awaited_once_with(0.01)
+
+
 class TestDocumentDownloadBlock:
 
 

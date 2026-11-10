@@ -62,6 +62,20 @@ class TestCopilotReasoningEffortClamp:
         )
         assert extra_body["reasoning"] == {"effort": "high"}
 
+    def test_ultra_downgrades_to_max_when_max_is_highest_supported(
+        self, copilot_profile, monkeypatch
+    ):
+        _patch_efforts(
+            monkeypatch,
+            ["minimal", "low", "medium", "high", "xhigh", "max"],
+        )
+        extra_body, _ = copilot_profile.build_api_kwargs_extras(
+            model="gpt-5.6-sol",
+            reasoning_config={"effort": "ultra"},
+            supports_reasoning=True,
+        )
+        assert extra_body["reasoning"] == {"effort": "max"}
+
     def test_minimal_downgrades_to_low_when_unsupported(self, copilot_profile, monkeypatch):
         _patch_efforts(monkeypatch, ["low", "medium", "high"])
         extra_body, _ = copilot_profile.build_api_kwargs_extras(

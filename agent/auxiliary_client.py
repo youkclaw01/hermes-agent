@@ -1931,7 +1931,7 @@ class BedrockAuxiliaryClient:
         self._model = model
         adapter = _BedrockCompletionsAdapter(region, model)
         self.chat = _BedrockChatShim(adapter)
-        self.api_key = "aws-sdk"
+        self.api_key = "[REDACTED]"
         self.base_url = f"https://bedrock-runtime.{region}.amazonaws.com"
 
     def close(self):
@@ -5803,6 +5803,39 @@ def resolve_provider_client(
         if raw_codex:
             return False
         if api_mode == "codex_responses":
+            # Copilot serves each model on exactly one wire: GPT-5+ on the
+            # Responses API, everything else (Claude, Gemini, …) on Chat
+            # Completions.  A profile-level ``api_mode: codex_responses`` is a
+            # statement about the model that was configured when the line was
+            # written, NOT about whichever model the caller is resolving now.
+            # Honouring it blindly wraps a Claude slot in CodexAuxiliaryClient
+            # and every call dies with HTTP 400 ``unsupported_api_for_model``
+            # ("model claude-opus-5 does not support Responses API").
+            #
+            # That is exactly how a stale ``api_mode`` silently disabled the
+            # goal judge: main chat resolved its own mode per-model and kept
+            # working, while the auxiliary lane inherited the stale literal and
+            # 400'd on every judge call.  The failure then surfaced as
+            # "completion rejected by judge", which reads like a review verdict
+            # rather than a transport bug.
+            #
+            # Defer to the provider's own per-model capability check so a
+            # Responses-capable model still wraps and a Chat-Completions model
+            # stays plain.  Unknown providers keep the explicit request.
+            if provider == "copilot" and model_str:
+                try:
+                    from hermes_cli.models import _should_use_copilot_responses_api
+
+                    if not _should_use_copilot_responses_api(model_str):
+                        logger.debug(
+                            "resolve_provider_client: ignoring api_mode="
+                            "codex_responses for copilot model %s — it is "
+                            "served over chat.completions",
+                            model_str,
+                        )
+                        return False
+                except ImportError:
+                    pass
             return True
         # Auto-detect: api.openai.com + codex model name pattern
         if api_mode and api_mode != "codex_responses":
@@ -6421,7 +6454,7 @@ def resolve_provider_client(
                                "client: %s", exc)
                 return None, None
             client = AnthropicAuxiliaryClient(
-                real_client, final_model, api_key="aws-sdk",
+                real_client, final_model, api_key="[REDACTED]",
                 base_url=base_url,
             )
             logger.debug("resolve_provider_client: bedrock anthropic (%s, %s)",

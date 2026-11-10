@@ -130,7 +130,7 @@ class TestProviderModelIds:
                 "model": {
                     "provider": "anthropic",
                     "base_url": "http://localhost:6655/anthropic/v1",
-                    "api_key": "proxy-key",
+                    "api_key": "[REDACTED]",
                 }
             },
         ), patch(
@@ -150,7 +150,7 @@ class TestProviderModelIds:
                 "model": {
                     "provider": "custom",
                     "base_url": "http://localhost:6655/anthropic/v1",
-                    "api_key": "proxy-key",
+                    "api_key": "[REDACTED]",
                 }
             },
         ), patch(
@@ -232,6 +232,34 @@ class TestGithubReasoningEfforts:
             "medium",
             "high",
         ]
+
+    def test_gpt56_sol_fallback_supports_through_max(self):
+        assert github_model_reasoning_efforts("gpt-5.6-sol") == [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]
+
+    def test_claude_opus5_fallback_supports_through_max(self):
+        assert github_model_reasoning_efforts("claude-opus-5") == [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ]
+
+    def test_image_model_does_not_advertise_reasoning(self):
+        assert github_model_reasoning_efforts("gpt-image-2") == []
+
+    def test_fallback_uses_model_specific_maximums(self):
+        assert github_model_reasoning_efforts("claude-opus-4.6")[-1] == "max"
+        assert github_model_reasoning_efforts("gpt-5.5")[-1] == "xhigh"
+        assert github_model_reasoning_efforts("gemini-3.6-flash")[-1] == "high"
+        assert github_model_reasoning_efforts("grok-4.5")[-1] == "high"
 
 
 class TestCopilotNormalization:

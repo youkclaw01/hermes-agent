@@ -9052,6 +9052,73 @@ class TelegramAdapter(BasePlatformAdapter):
 
         self._pending_photo_batch_tasks[batch_key] = asyncio.create_task(self._flush_photo_batch(batch_key))
 
+    def _media_download_timeout_kwargs(self) -> dict[str, float]:
+        """Return bounded PTB timeout overrides for inbound media downloads."""
+        extra = self.config.extra or {}
+
+        def _bounded_float(key: str, default: float, minimum: float, maximum: float) -> float:
+            try:
+                value = float(extra.get(key, default))
+            except (TypeError, ValueError):
+                value = default
+            return max(minimum, min(maximum, value))
+
+        return {
+            "read_timeout": _bounded_float(
+                "media_download_read_timeout", 60.0, 5.0, 300.0
+            ),
+            "write_timeout": _bounded_float(
+                "media_download_write_timeout", 20.0, 5.0, 120.0
+            ),
+            "connect_timeout": _bounded_float(
+                "media_download_connect_timeout", 15.0, 3.0, 120.0
+            ),
+            "pool_timeout": _bounded_float(
+                "media_download_pool_timeout", 20.0, 3.0, 120.0
+            ),
+        }
+
+    async def _download_media_bytes(self, medium):
+        """Fetch Telegram media with bounded retries for transient failures.
+
+        ``get_file`` and the subsequent CDN download are idempotent reads, so
+        retrying a TimedOut/NetworkError is safe.  Non-network exceptions are
+        surfaced immediately to preserve the existing fail-closed behavior.
+        """
+        extra = self.config.extra or {}
+        try:
+            retries = int(extra.get("media_download_retries", 3))
+        except (TypeError, ValueError):
+            retries = 3
+        retries = max(1, min(5, retries))
+        try:
+            base_delay = float(extra.get("media_download_retry_base_delay", 1.0))
+        except (TypeError, ValueError):
+            base_delay = 1.0
+        base_delay = max(0.0, min(10.0, base_delay))
+        timeout_kwargs = self._media_download_timeout_kwargs()
+
+        for attempt in range(1, retries + 1):
+            try:
+                file_obj = await medium.get_file(**timeout_kwargs)
+                image_bytes = await file_obj.download_as_bytearray(**timeout_kwargs)
+                return file_obj, image_bytes
+            except Exception as exc:
+                if attempt >= retries or not self._looks_like_network_error(exc):
+                    raise
+                delay = min(base_delay * (2 ** (attempt - 1)), 10.0)
+                logger.warning(
+                    "[Telegram] Media download transient failure (%d/%d): %s; "
+                    "retrying in %.1fs",
+                    attempt,
+                    retries,
+                    _redact_telegram_error_text(exc),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+        raise RuntimeError("unreachable media download retry state")
+
     async def _handle_media_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming media messages, downloading images to local cache."""
         if not update.message:
@@ -9103,9 +9170,7 @@ class TelegramAdapter(BasePlatformAdapter):
             try:
                 # msg.photo is a list of PhotoSize sorted by size; take the largest
                 photo = msg.photo[-1]
-                file_obj = await photo.get_file()
-                # Download the image bytes directly into memory
-                image_bytes = await file_obj.download_as_bytearray()
+                file_obj, image_bytes = await self._download_media_bytes(photo)
                 # Determine extension from the file path if available
                 ext = ".jpg"
                 if file_obj.file_path:

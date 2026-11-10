@@ -17,6 +17,14 @@ _SAMPLE_CATALOG = [
         "capabilities": {
             "type": "chat",
             "limits": {"max_prompt_tokens": 1000000, "max_output_tokens": 64000},
+            "supports": {"reasoning_effort": ["low", "medium", "high", "max"]},
+        },
+    },
+    {
+        "id": "gpt-5.4",
+        "capabilities": {
+            "type": "chat",
+            "limits": {"max_prompt_tokens": 128000, "max_output_tokens": 32768},
         },
     },
     {
@@ -54,9 +62,11 @@ def _clear_cache():
 
     mod._copilot_context_cache = {}
     mod._copilot_context_cache_time = 0.0
+    mod._copilot_reasoning_efforts_cache = {}
     yield
     mod._copilot_context_cache = {}
     mod._copilot_context_cache_time = 0.0
+    mod._copilot_reasoning_efforts_cache = {}
 
 
 class TestGetCopilotModelContext:
@@ -67,6 +77,27 @@ class TestGetCopilotModelContext:
         assert get_copilot_model_context("claude-opus-4.6-1m") == 1_000_000
         assert get_copilot_model_context("gpt-4.1") == 128_000
 
+    @patch("hermes_cli.models.fetch_github_model_catalog", return_value=_SAMPLE_CATALOG)
+    def test_context_probe_populates_reasoning_capability_cache(self, mock_fetch):
+        from hermes_cli.models import github_model_reasoning_efforts
+
+        get_copilot_model_context("claude-opus-4.6-1m")
+
+        assert github_model_reasoning_efforts("claude-opus-4.6-1m") == [
+            "low",
+            "medium",
+            "high",
+            "max",
+        ]
+
+
+    @patch("hermes_cli.models.fetch_github_model_catalog", return_value=_SAMPLE_CATALOG)
+    def test_context_probe_caches_negative_reasoning_capability(self, mock_fetch):
+        from hermes_cli.models import github_model_reasoning_efforts
+
+        get_copilot_model_context("gpt-5.4")
+
+        assert github_model_reasoning_efforts("gpt-5.4") == []
 
     @patch("hermes_cli.models.fetch_github_model_catalog", return_value=_SAMPLE_CATALOG)
     def test_cache_expires(self, mock_fetch):
@@ -194,10 +225,10 @@ class TestGetCopilotModelContext:
 
         mock_urlopen.return_value = _Resp()
 
-        mod.fetch_github_model_catalog(api_key="token-a")
+        mod.fetch_github_model_catalog(api_key="[REDACTED]")
         assert mock_urlopen.call_count == 1
         # A different token must not be served the previous account's catalog.
-        mod.fetch_github_model_catalog(api_key="token-b")
+        mod.fetch_github_model_catalog(api_key="[REDACTED]")
         assert mock_urlopen.call_count == 2
 
     @patch("hermes_cli.models.fetch_github_model_catalog", return_value=[])

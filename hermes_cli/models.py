@@ -33,8 +33,47 @@ _HERMES_USER_AGENT = f"hermes-cli/{_HERMES_VERSION}"
 COPILOT_BASE_URL = "https://api.githubcopilot.com"
 COPILOT_MODELS_URL = f"{COPILOT_BASE_URL}/models"
 COPILOT_EDITOR_VERSION = "vscode/1.104.1"
-COPILOT_REASONING_EFFORTS_GPT5 = ["minimal", "low", "medium", "high"]
+
+# Offline fallback for the reasoning capabilities currently advertised by
+# GitHub Copilot.  A live /models catalog remains authoritative whenever the
+# caller supplies it; this table keeps gateway/runtime calls correct when no
+# authenticated catalog is available in-process.
+COPILOT_REASONING_EFFORTS_GPT5 = ["none", "low", "medium", "high", "xhigh"]
+COPILOT_REASONING_EFFORTS_GPT56 = [*COPILOT_REASONING_EFFORTS_GPT5, "max"]
+COPILOT_REASONING_EFFORTS_CLAUDE_MAX = ["low", "medium", "high", "xhigh", "max"]
 COPILOT_REASONING_EFFORTS_O_SERIES = ["low", "medium", "high"]
+COPILOT_REASONING_EFFORT_ORDER = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+COPILOT_REASONING_EFFORTS_BY_MODEL = {
+    "claude-opus-4.6": ["low", "medium", "high", "max"],
+    "claude-opus-4.7": list(COPILOT_REASONING_EFFORTS_CLAUDE_MAX),
+    "claude-opus-4.8": list(COPILOT_REASONING_EFFORTS_CLAUDE_MAX),
+    "claude-opus-5": list(COPILOT_REASONING_EFFORTS_CLAUDE_MAX),
+    "claude-sonnet-4.6": ["low", "medium", "high", "max"],
+    "claude-sonnet-5": list(COPILOT_REASONING_EFFORTS_CLAUDE_MAX),
+    "gemini-3.1-pro-preview": ["low", "medium", "high"],
+    "gemini-3.5-flash": ["minimal", "low", "medium", "high"],
+    "gemini-3.6-flash": ["minimal", "low", "medium", "high"],
+    "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
+    "gpt-5.4-mini": ["none", "low", "medium", "high", "xhigh"],
+    "gpt-5.4": ["none", "low", "medium", "high", "xhigh"],
+    "gpt-5.5": ["none", "low", "medium", "high", "xhigh"],
+    "gpt-5.6-luna": list(COPILOT_REASONING_EFFORTS_GPT56),
+    "gpt-5.6-sol": list(COPILOT_REASONING_EFFORTS_GPT56),
+    "gpt-5.6-terra": list(COPILOT_REASONING_EFFORTS_GPT56),
+    "gpt-5-mini": ["low", "medium", "high"],
+    "grok-4.5": ["low", "medium", "high"],
+    "mai-code-1-flash": ["low", "medium", "high"],
+    "mai-code-1-flash-picker": ["low", "medium", "high"],
+}
 
 def _urlopen_model_catalog_request(req: urllib.request.Request, *, timeout: float):
     """Open catalog requests without forwarding headers across origins."""
@@ -3533,8 +3572,9 @@ def fetch_github_model_catalog(
 
 # ─── Copilot catalog context-window helpers ─────────────────────────────────
 
-# Module-level cache: {model_id: max_prompt_tokens}
+# Module-level caches populated by the same authenticated /models probe.
 _copilot_context_cache: dict[str, int] = {}
+_copilot_reasoning_efforts_cache: dict[str, list[str]] = {}
 _copilot_context_cache_time: float = 0.0
 _COPILOT_CONTEXT_CACHE_TTL = 3600  # 1 hour
 
@@ -3545,7 +3585,8 @@ def get_copilot_model_context(model_id: str, api_key: Optional[str] = None) -> O
     Results are cached in-process for 1 hour to avoid repeated API calls.
     Returns the token limit or None if not found.
     """
-    global _copilot_context_cache, _copilot_context_cache_time
+    global _copilot_context_cache, _copilot_reasoning_efforts_cache
+    global _copilot_context_cache_time
 
     # Serve from cache if fresh
     if _copilot_context_cache and (time.time() - _copilot_context_cache_time < _COPILOT_CONTEXT_CACHE_TTL):
@@ -3559,7 +3600,8 @@ def get_copilot_model_context(model_id: str, api_key: Optional[str] = None) -> O
     if not catalog:
         return None
 
-    cache: dict[str, int] = {}
+    context_cache: dict[str, int] = {}
+    reasoning_cache: dict[str, list[str]] = {}
     for item in catalog:
         mid = str(item.get("id") or "").strip()
         if not mid:
@@ -3568,12 +3610,28 @@ def get_copilot_model_context(model_id: str, api_key: Optional[str] = None) -> O
         limits = caps.get("limits") or {}
         max_prompt = limits.get("max_prompt_tokens")
         if isinstance(max_prompt, int) and max_prompt > 0:
-            cache[mid] = max_prompt
+            context_cache[mid] = max_prompt
+        supports = caps.get("supports") or {}
+        efforts = supports.get("reasoning_effort")
+        normalized_efforts: list[str] = []
+        if isinstance(efforts, list):
+            normalized_efforts = list(
+                dict.fromkeys(
+                    str(effort).strip().lower()
+                    for effort in efforts
+                    if str(effort).strip()
+                )
+            )
+        # Cache negative capability results as well.  The authenticated live
+        # catalog is authoritative: a listed model without reasoning_effort
+        # must not fall through to an optimistic static family fallback.
+        reasoning_cache[mid] = normalized_efforts
 
-    _copilot_context_cache = cache
+    _copilot_context_cache = context_cache
+    _copilot_reasoning_efforts_cache = reasoning_cache
     _copilot_context_cache_time = time.time()
 
-    return cache.get(model_id)
+    return context_cache.get(model_id)
 
 
 def _is_github_models_base_url(base_url: Optional[str]) -> bool:
@@ -4033,9 +4091,64 @@ def _github_reasoning_efforts_for_model_id(model_id: str) -> list[str]:
     if raw.startswith(("openai/o1", "openai/o3", "openai/o4", "o1", "o3", "o4")):
         return list(COPILOT_REASONING_EFFORTS_O_SERIES)
     normalized = normalize_copilot_model_id(model_id).lower()
+    model_fallback = COPILOT_REASONING_EFFORTS_BY_MODEL.get(normalized)
+    if model_fallback is not None:
+        return list(model_fallback)
+    if normalized.startswith(("gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra")):
+        return list(COPILOT_REASONING_EFFORTS_GPT56)
     if normalized.startswith("gpt-5"):
         return list(COPILOT_REASONING_EFFORTS_GPT5)
     return []
+
+
+def clamp_github_reasoning_effort(
+    requested_effort: Optional[str], supported_efforts: list[str]
+) -> Optional[str]:
+    """Resolve a requested Hermes effort to the strongest compatible level.
+
+    Copilot exposes a model-specific effort list.  Hermes additionally offers
+    ``ultra`` as a provider-neutral top level, so when a model tops out at
+    ``max`` (or lower), ``ultra`` must select that actual maximum rather than
+    falling back to ``medium``.  Unknown values retain the historical medium
+    fallback.
+    """
+    supported = list(
+        dict.fromkeys(
+            str(effort).strip().lower()
+            for effort in supported_efforts
+            if str(effort).strip()
+        )
+    )
+    if not supported:
+        return None
+
+    requested = str(requested_effort or "medium").strip().lower()
+    if requested in supported:
+        return requested
+
+    try:
+        requested_rank = COPILOT_REASONING_EFFORT_ORDER.index(requested)
+    except ValueError:
+        return "medium" if "medium" in supported else supported[0]
+
+    ranked_supported = [
+        effort
+        for effort in supported
+        if effort in COPILOT_REASONING_EFFORT_ORDER
+        and COPILOT_REASONING_EFFORT_ORDER.index(effort) <= requested_rank
+        and effort != "none"
+    ]
+    if ranked_supported:
+        return max(
+            ranked_supported,
+            key=COPILOT_REASONING_EFFORT_ORDER.index,
+        )
+
+    # ``minimal`` is not accepted by every model; preserve the existing
+    # compatibility behavior by selecting ``low`` when it is the floor.
+    if requested == "minimal" and "low" in supported:
+        return "low"
+    return "medium" if "medium" in supported else supported[0]
 
 
 def _should_use_copilot_responses_api(model_id: str) -> bool:
@@ -4247,6 +4360,15 @@ def github_model_reasoning_efforts(
     normalized = normalize_copilot_model_id(model_id, catalog=catalog, api_key=api_key)
     if not normalized:
         return []
+
+    if (
+        catalog is None
+        and not api_key
+        and time.time() - _copilot_context_cache_time < _COPILOT_CONTEXT_CACHE_TTL
+    ):
+        cached_efforts = _copilot_reasoning_efforts_cache.get(normalized)
+        if cached_efforts is not None:
+            return list(cached_efforts)
 
     catalog_entry = None
     if catalog is not None:
